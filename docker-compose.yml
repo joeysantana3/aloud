@@ -1,0 +1,9 @@
+services:
+  tts-web:
+    build: .
+    container_name: tts-web
+    restart: unless-stopped
+    ports:
+      - "8880:8880"
+    volumes:
+      - ./data:/data
