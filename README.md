@@ -57,6 +57,10 @@ Notes:
 
 - Markdown uploads are converted to clean narration text: headings and link
   text are read, code blocks are skipped.
+- Web pages work too: upload `.html` or an `.mht`/`.mhtml` single-file
+  archive (Android Chrome's "Download page"). The main article text is
+  narrated; navigation, sidebars, footers, and scripts are skipped, and the
+  page title becomes the item title.
 - Performance on this machine (Ryzen AI 9 HX PRO 370, CPU inference): roughly
   4–5× realtime — a 10-minute article takes ~2 minutes to generate.
 - API: `POST /api/jobs` (text or file upload), `GET /api/jobs/{id}`,

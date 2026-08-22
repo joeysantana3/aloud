@@ -21,7 +21,8 @@ log = logging.getLogger("tts-web")
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 MAX_TEXT_CHARS = 200_000
-MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+# .mht archives bundle base64 images we discard, so the cap is generous.
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
 manager = JobManager()
 
@@ -98,12 +99,13 @@ async def create_job(
     if file is not None:
         raw = await file.read()
         if len(raw) > MAX_UPLOAD_BYTES:
-            raise HTTPException(413, "File too large (5 MB max)")
+            raise HTTPException(413, "File too large (25 MB max)")
         try:
-            content = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            raise HTTPException(400, "File must be UTF-8 text or markdown")
-        speak_text = textproc.prepare(content, file.filename)
+            speak_text, doc_title = textproc.prepare_upload(raw, file.filename)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        if not title:
+            title = doc_title or ""
         if not title and file.filename:
             title = Path(file.filename).stem.replace("-", " ").replace("_", " ")
     else:
