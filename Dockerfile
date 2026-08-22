@@ -20,4 +20,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=300s \
     CMD curl -fs http://localhost:${PORT:-8880}/api/health || exit 1
 
 # Render injects PORT; default keeps local docker-compose on 8880.
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8880}"]
+# --workers 1 is load-bearing: Render also injects WEB_CONCURRENCY=2, which
+# uvicorn silently honors — but job state and the engine live in-process,
+# so this app must be exactly one process.
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8880} --workers 1"]

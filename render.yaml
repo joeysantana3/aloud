@@ -20,6 +20,13 @@ services:
     envVars:
       - key: DATA_DIR
         value: /data
+      # os.cpu_count() sees the host, not the plan's cgroup — size the synth
+      # pool for the plan's 2 CPUs explicitly (chunks parallelize well; one
+      # ONNX run scales poorly past a few threads).
+      - key: SYNTH_WORKERS
+        value: "2"
+      - key: SYNTH_THREADS
+        value: "1"
       # Access token for the app + API. Auto-generated on first deploy;
       # read it with `render services env get` or in the dashboard, or set
       # your own value there. Unsetting it turns auth off (LAN/Tailscale use).
