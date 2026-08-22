@@ -99,6 +99,17 @@ def job_part(job_id: str, index: int):
     return FileResponse(path, media_type="audio/mpeg")
 
 
+@app.get("/api/jobs/{job_id}/chunks")
+def job_chunks(job_id: str):
+    """Chunk texts for the live transcript while a job streams (in-memory,
+    same lifetime contract as job parts)."""
+    job = manager.get(job_id)
+    if job is None or not job.chunks:
+        raise HTTPException(404, "No chunks for this job")
+    return {"chunks": [{"text": c, "sentences": textproc.split_sentences(c)}
+                       for c in job.chunks]}
+
+
 @app.get("/api/library")
 def library():
     return {"items": manager.library()}
@@ -116,6 +127,14 @@ def library_audio(item_id: str, download: bool = False):
     if download:
         headers["Content-Disposition"] = f'attachment; filename="{safe}.mp3"'
     return FileResponse(path, media_type="audio/mpeg", headers=headers)
+
+
+@app.get("/api/library/{item_id}/timeline")
+def library_timeline(item_id: str):
+    path = manager.timeline_path(item_id)
+    if path is None:
+        raise HTTPException(404, "No timeline for this id")
+    return FileResponse(path, media_type="application/json")
 
 
 @app.delete("/api/library/{item_id}")

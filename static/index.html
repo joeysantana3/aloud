@@ -19,7 +19,7 @@
 
 <header class="masthead">
   <div class="wordmark">Aloud<span id="statusDot" class="status-dot" title="Voice engine warming up"></span></div>
-  <p class="tagline">Your words, read to you. <span class="build">build 2026-08-22 08:48 PT</span></p>
+  <p class="tagline">Your words, read to you. <span class="build">build 2026-08-22 10:14 PT</span></p>
 </header>
 
 <main>
@@ -48,7 +48,7 @@
         <select id="voice"></select>
       </label>
       <label class="field">
-        <span class="field-label">Speed <output id="speedVal">1.0×</output></span>
+        <span class="field-label">Voice pace <output id="speedVal">1.0×</output></span>
         <input type="range" id="speed" min="0.6" max="1.6" step="0.05" value="1">
       </label>
       <label class="field">
@@ -82,6 +82,9 @@
     <span class="time" id="durTime">0:00</span>
   </div>
   <div class="transport">
+    <button id="transcriptBtn" class="skip" type="button" aria-label="Show transcript" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v2.2H4zm0 4.9h16v2.2H4zm0 4.9h10v2.2H4z"/></svg>
+    </button>
     <button id="back10" class="skip" type="button" aria-label="Back 10 seconds">
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <path d="M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z"/>
@@ -100,9 +103,19 @@
         <text x="12" y="15.5" text-anchor="middle" font-size="6.5">10</text>
       </svg>
     </button>
+    <button id="rate" class="rate" type="button" aria-label="Playback speed">1×</button>
   </div>
   <audio id="audio" preload="metadata"></audio>
 </footer>
+
+<section id="transcript" class="transcript" hidden>
+  <header class="transcript-head">
+    <div class="transcript-title" id="transcriptTitle"></div>
+    <button id="transcriptClose" class="transcript-close" type="button" aria-label="Close transcript">&times;</button>
+  </header>
+  <div id="transcriptBody" class="transcript-body"></div>
+  <button id="followBtn" class="follow-pill" type="button" hidden>Resume following</button>
+</section>
 
 <script src="/app.js"></script>
 </body>

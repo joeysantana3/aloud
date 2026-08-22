@@ -121,6 +121,13 @@ def _split_long(sentence: str, max_chars: int) -> list[str]:
     return parts
 
 
+def split_sentences(text: str) -> list[str]:
+    """Split a chunk into sentence cues, on the same boundaries chunk_text
+    uses. Lives server-side only: the lookbehind regex needs iOS 16.4+ in JS.
+    """
+    return [s for s in _SENTENCE_RE.split(text) if s.strip()]
+
+
 def default_title(text: str, max_words: int = 8) -> str:
     words = text.split()
     title = " ".join(words[:max_words]).rstrip(".,;:!?")

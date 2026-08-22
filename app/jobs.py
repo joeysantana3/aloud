@@ -1,5 +1,6 @@
 """Synthesis job queue (single worker thread) and SQLite-backed library."""
 
+import json
 import logging
 import queue
 import shutil
@@ -21,7 +22,8 @@ DB_PATH = tts.DATA_DIR / "library.db"
 PARTS_DIR = tts.AUDIO_DIR / "parts"
 
 # Half a second of silence stitched between chunks for natural pacing.
-_GAP = np.zeros(int(0.5 * tts.SAMPLE_RATE), dtype=np.float32)
+GAP_SECS = 0.5
+_GAP = np.zeros(int(GAP_SECS * tts.SAMPLE_RATE), dtype=np.float32)
 
 
 @dataclass
@@ -39,6 +41,8 @@ class Job:
     # Streaming: parts 0..parts_ready-1 are encoded and playable in order.
     parts_total: int = 0
     parts_ready: int = 0
+    # Chunk texts, kept while the job is in memory for the live transcript.
+    chunks: list[str] = field(default_factory=list)
 
 
 class JobManager:
@@ -103,6 +107,7 @@ class JobManager:
         job.status = "running"
         started = time.time()
         chunks = textproc.chunk_text(job.text) or [" "]
+        job.chunks = chunks
         job.parts_total = len(chunks)
         parts_dir = self._parts_dir(job.id)
         parts_dir.mkdir(parents=True, exist_ok=True)
@@ -116,8 +121,12 @@ class JobManager:
             if i < len(chunks) - 1:
                 samples = np.concatenate([samples, _GAP])
             tts.encode_mp3(samples, self._part_path(job.id, i))
+            # Duration of the *encoded* part: LAME pads to MP3 frame
+            # boundaries, and only encoded durations sum exactly to the
+            # concatenated file — raw sample counts drift ~15s over an hour.
+            encoded = tts.mp3_duration(self._part_path(job.id, i))
             with publish_lock:
-                durations[i] = len(samples) / tts.SAMPLE_RATE
+                durations[i] = encoded
                 finished[i] = True
                 job.progress = sum(finished) / len(chunks)
                 # Parts become playable strictly in order: advance the ready
@@ -137,6 +146,10 @@ class JobManager:
             [self._part_path(job.id, i) for i in range(len(chunks))],
             self._audio_path(job.id))
         job.duration = sum(durations)
+        try:
+            self._write_timeline(job, durations)
+        except Exception:  # noqa: BLE001 - the audio is still worth saving
+            log.exception("job %s: timeline write failed", job.id)
         self._save_to_library(job)
         job.status = "done"
         elapsed = time.time() - started
@@ -144,9 +157,45 @@ class JobManager:
                  job.id, job.duration, elapsed,
                  job.duration / max(elapsed, 0.01), len(chunks))
 
+    def _write_timeline(self, job: Job, durations: list[float]):
+        """Sidecar JSON mapping text to time in the concatenated file.
+
+        Chunk starts are exact (cumulative encoded part durations). Sentence
+        cues inside a chunk are char-weight interpolated over the chunk's
+        speech portion (its duration minus the stitched silence gap), so cue
+        error is bounded and re-anchored at every chunk boundary.
+        """
+        starts, t = [], 0.0
+        for d in durations:
+            starts.append(t)
+            t += d
+        cues = []
+        for i, chunk in enumerate(job.chunks):
+            sentences = textproc.split_sentences(chunk) or [chunk]
+            gap = GAP_SECS if i < len(job.chunks) - 1 else 0.0
+            speech = max(durations[i] - gap, 0.0)
+            total_chars = sum(len(s) for s in sentences) or 1
+            offset = 0.0
+            for s in sentences:
+                share = speech * len(s) / total_chars
+                cues.append({"start": round(starts[i] + offset, 3),
+                             "duration": round(share, 3), "text": s, "chunk": i})
+                offset += share
+        self._timeline_path(job.id).write_text(json.dumps({
+            "version": 1,
+            "duration": round(sum(durations), 3),
+            "chunks": [{"start": round(s, 3), "duration": round(d, 3)}
+                       for s, d in zip(starts, durations)],
+            "cues": cues,
+        }))
+
     @staticmethod
     def _audio_path(item_id: str) -> Path:
         return tts.AUDIO_DIR / f"{item_id}.mp3"
+
+    @staticmethod
+    def _timeline_path(item_id: str) -> Path:
+        return tts.AUDIO_DIR / f"{item_id}.timeline.json"
 
     @staticmethod
     def _parts_dir(item_id: str) -> Path:
@@ -198,7 +247,10 @@ class JobManager:
         with self._db() as db:
             rows = db.execute(
                 "SELECT * FROM library ORDER BY created_at DESC").fetchall()
-        return [dict(r) for r in rows]
+        items = [dict(r) for r in rows]
+        for item in items:
+            item["has_timeline"] = self._timeline_path(item["id"]).exists()
+        return items
 
     def library_item(self, item_id: str) -> dict | None:
         with self._db() as db:
@@ -210,11 +262,16 @@ class JobManager:
         path = self._audio_path(item_id)
         return path if path.exists() else None
 
+    def timeline_path(self, item_id: str) -> Path | None:
+        path = self._timeline_path(item_id)
+        return path if path.exists() else None
+
     def delete(self, item_id: str) -> bool:
         with self._db() as db:
             deleted = db.execute(
                 "DELETE FROM library WHERE id = ?", (item_id,)).rowcount
         self._audio_path(item_id).unlink(missing_ok=True)
+        self._timeline_path(item_id).unlink(missing_ok=True)
         shutil.rmtree(self._parts_dir(item_id), ignore_errors=True)
         self._jobs.pop(item_id, None)
         return bool(deleted)

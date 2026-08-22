@@ -119,6 +119,27 @@ def encode_mp3(samples: np.ndarray, dest: Path) -> None:
         raise RuntimeError(f"ffmpeg failed: {proc.stderr.decode(errors='replace')}")
 
 
+def mp3_duration(path: Path) -> float:
+    """Exact duration of an encoded MP3, in seconds.
+
+    ffprobe counts audio frames excluding the Xing/Info header frame, which
+    makes per-part durations exactly additive under concat_mp3's stream copy
+    (the concat demuxer drops each part's Info frame). Raw sample counts are
+    NOT usable here: LAME pads every part to frame boundaries, which drifts
+    15-20s over a 90-minute file. The exactness is a property of the current
+    lame/concat pipeline; the client-side timeline rescale guard is the
+    backstop if that ever changes.
+    """
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "csv=p=0", str(path)],
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffprobe failed: {proc.stderr.decode(errors='replace')}")
+    return float(proc.stdout.strip())
+
+
 def concat_mp3(parts: list[Path], dest: Path) -> None:
     """Stitch MP3 parts into one file without re-encoding (stream copy)."""
     listfile = dest.with_suffix(".concat.txt")

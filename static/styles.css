@@ -18,6 +18,9 @@
 
 * { box-sizing: border-box; }
 
+/* Author display rules (flex etc.) must not defeat the hidden attribute. */
+[hidden] { display: none !important; }
+
 html { -webkit-text-size-adjust: 100%; }
 
 body {
@@ -364,8 +367,14 @@ button { font-family: var(--font-body); }
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 28px;
+  gap: 16px;
   margin-top: 2px;
+}
+/* Keep the play button centered even before a timeline exists. */
+#transcriptBtn[hidden] {
+  display: flex !important; /* outranks the global [hidden] rule by specificity */
+  visibility: hidden;
+  pointer-events: none;
 }
 .transport button {
   display: flex;
@@ -396,5 +405,112 @@ button { font-family: var(--font-body); }
 .play-pause svg { width: 30px; height: 30px; }
 .play-pause:active { transform: translateY(1px); }
 
+.rate {
+  min-width: 44px;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: transparent;
+  border: 1px solid var(--panel-edge);
+  color: var(--paper);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  cursor: pointer;
+}
+.rate:active { color: var(--lamp); border-color: var(--lamp); }
+
 /* Resume marker in library metadata */
 .lib-resume { color: var(--lamp); }
+
+/* ---------- transcript ---------- */
+
+.player { z-index: 20; }
+
+.transcript {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  background: var(--night);
+  display: flex;
+  flex-direction: column;
+  padding-top: env(safe-area-inset-top);
+}
+
+.transcript-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--panel-edge);
+  max-width: 640px;
+  width: 100%;
+  margin-inline: auto;
+}
+.transcript-title {
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 17px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transcript-close {
+  flex: none;
+  width: 34px; height: 34px;
+  border-radius: 50%;
+  background: var(--panel);
+  border: 1px solid var(--panel-edge);
+  color: var(--paper);
+  font-size: 19px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+/* Own scroll container — page scroll and transcript scroll must never mix,
+   or the follow-suspension logic can't tell who scrolled. */
+.transcript-body {
+  position: relative;
+  flex: 1;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 20px 16px calc(170px + env(safe-area-inset-bottom));
+  max-width: 640px;
+  width: 100%;
+  margin-inline: auto;
+}
+
+.cue {
+  margin: 0 0 2px;
+  padding: 6px 12px;
+  border-left: 3px solid transparent;
+  border-radius: 6px;
+  color: var(--dim);
+  font-size: 17px;
+  line-height: 1.6;
+  cursor: pointer;
+  transition: color 0.3s, background 0.3s;
+}
+.cue.active {
+  color: var(--paper);
+  border-left-color: var(--lamp);
+  background: var(--panel);
+}
+.transcript.live .cue { cursor: default; }
+
+.follow-pill {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(160px + env(safe-area-inset-bottom));
+  z-index: 15;
+  background: linear-gradient(180deg, var(--lamp), var(--lamp-deep));
+  color: #241505;
+  border: none;
+  border-radius: 999px;
+  padding: 10px 18px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+}
