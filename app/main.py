@@ -86,8 +86,17 @@ def job_status(job_id: str):
     return {
         "id": job.id, "title": job.title, "status": job.status,
         "progress": round(job.progress, 3), "duration": round(job.duration, 1),
+        "parts_total": job.parts_total, "parts_ready": job.parts_ready,
         "error": job.error,
     }
+
+
+@app.get("/api/jobs/{job_id}/parts/{index}")
+def job_part(job_id: str, index: int):
+    path = manager.part_path(job_id, index)
+    if path is None:
+        raise HTTPException(404, "Part not ready")
+    return FileResponse(path, media_type="audio/mpeg")
 
 
 @app.get("/api/library")

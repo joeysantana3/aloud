@@ -14,7 +14,7 @@ docker compose up -d --build
 First start downloads the model (~350 MB) into `./data/models/`; the engine is
 ready in under a minute after that. The app listens on **port 8880**:
 
-- Tailscale: `http://100.90.159.7:8880` (or `http://omv:8880` with MagicDNS)
+- Tailscale: `http://<tailscale-ip>:8880` (or `http://<hostname>:8880` with MagicDNS)
 - LAN / VPN: `http://<lan-ip>:8880`
 
 Generated MP3s and the library database live in `./data/` — the container is
@@ -25,7 +25,7 @@ disposable, the data volume is not.
 - Open the URL in Safari and use **Share → Add to Home Screen** to install it
   as an app.
 - For HTTPS (nicer, and required for the offline app-shell cache):
-  `tailscale serve --bg 8880`, then use `https://omv.<tailnet>.ts.net`.
+  `tailscale serve --bg 8880`, then use `https://<hostname>.<tailnet>.ts.net`.
 
 ## Notes
 

@@ -3,6 +3,7 @@
 import logging
 import os
 import subprocess
+import threading
 import urllib.request
 from pathlib import Path
 
@@ -39,6 +40,13 @@ CURATED_VOICES = {
 DEFAULT_VOICE = "af_heart"
 SAMPLE_RATE = 24000
 
+# One ONNX inference run scales poorly past a handful of threads, so instead of
+# letting one run grab every core we run several chunks concurrently, each on a
+# slice of the CPU. On 24 cores: 4 workers x 6 threads.
+_CPUS = os.cpu_count() or 4
+SYNTH_WORKERS = int(os.environ.get("SYNTH_WORKERS", str(max(1, min(4, _CPUS // 6)))))
+INTRA_OP_THREADS = int(os.environ.get("SYNTH_THREADS", str(max(1, _CPUS // SYNTH_WORKERS))))
+
 
 def ensure_models() -> None:
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
@@ -57,11 +65,19 @@ def ensure_models() -> None:
 class Engine:
     def __init__(self):
         ensure_models()
+        import onnxruntime as rt
         from kokoro_onnx import Kokoro
-        self._kokoro = Kokoro(
+        opts = rt.SessionOptions()
+        opts.intra_op_num_threads = INTRA_OP_THREADS
+        session = rt.InferenceSession(
             str(MODEL_DIR / "kokoro-v1.0.onnx"),
-            str(MODEL_DIR / "voices-v1.0.bin"),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
         )
+        self._kokoro = Kokoro.from_session(session, str(MODEL_DIR / "voices-v1.0.bin"))
+        # espeak-based phonemization is not thread-safe; ONNX Session.run is.
+        self._phoneme_lock = threading.Lock()
+        log.info("engine: %d workers x %d threads", SYNTH_WORKERS, INTRA_OP_THREADS)
 
     def voices(self) -> list[dict]:
         available = set(self._kokoro.get_voices())
@@ -77,9 +93,15 @@ class Engine:
         return result
 
     def synthesize(self, text: str, voice: str, speed: float) -> np.ndarray:
-        """Synthesize one chunk; returns float32 samples at SAMPLE_RATE."""
+        """Synthesize one chunk; returns float32 samples at SAMPLE_RATE.
+
+        Safe to call from multiple threads (up to SYNTH_WORKERS concurrently).
+        """
         lang = "en-gb" if voice.startswith("b") else "en-us"
-        samples, sr = self._kokoro.create(text, voice=voice, speed=speed, lang=lang)
+        with self._phoneme_lock:
+            phonemes = self._kokoro.tokenizer.phonemize(text, lang)
+        samples, sr = self._kokoro.create(
+            phonemes, voice=voice, speed=speed, lang=lang, is_phonemes=True)
         assert sr == SAMPLE_RATE, f"unexpected sample rate {sr}"
         return samples
 
@@ -95,3 +117,20 @@ def encode_mp3(samples: np.ndarray, dest: Path) -> None:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed: {proc.stderr.decode(errors='replace')}")
+
+
+def concat_mp3(parts: list[Path], dest: Path) -> None:
+    """Stitch MP3 parts into one file without re-encoding (stream copy)."""
+    listfile = dest.with_suffix(".concat.txt")
+    listfile.write_text("".join(f"file '{p.resolve()}'\n" for p in parts))
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error",
+             "-f", "concat", "-safe", "0", "-i", str(listfile),
+             "-c", "copy", str(dest)],
+            capture_output=True,
+        )
+    finally:
+        listfile.unlink(missing_ok=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg concat failed: {proc.stderr.decode(errors='replace')}")

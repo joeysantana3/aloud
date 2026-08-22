@@ -75,6 +75,11 @@ def prepare(raw: str, filename: str | None = None) -> str:
 _SENTENCE_RE = re.compile(r"(?<=[.!?…])\s+")
 
 
+# The first chunks are kept short so the first audio part is ready (and
+# playing) within seconds; later chunks grow to the full size for efficiency.
+_CHUNK_RAMP = (150, 275)
+
+
 def chunk_text(text: str, max_chars: int = 400) -> list[str]:
     """Split text on sentence boundaries into chunks of ~max_chars.
 
@@ -83,9 +88,14 @@ def chunk_text(text: str, max_chars: int = 400) -> list[str]:
     """
     chunks: list[str] = []
     current = ""
+
+    def limit() -> int:
+        return min(_CHUNK_RAMP[len(chunks)] if len(chunks) < len(_CHUNK_RAMP)
+                   else max_chars, max_chars)
+
     for sentence in _SENTENCE_RE.split(text):
         for piece in _split_long(sentence, max_chars):
-            if current and len(current) + len(piece) + 1 > max_chars:
+            if current and len(current) + len(piece) + 1 > limit():
                 chunks.append(current)
                 current = piece
             else:

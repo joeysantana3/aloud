@@ -1,6 +1,6 @@
 /* Cache the app shell; let API and audio requests hit the network. */
 
-const CACHE = "aloud-v1";
+const CACHE = "aloud-v5";
 const SHELL = ["/", "/styles.css", "/app.js", "/manifest.webmanifest", "/icons/icon.svg"];
 
 self.addEventListener("install", (event) => {

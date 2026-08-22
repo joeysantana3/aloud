@@ -2,10 +2,12 @@
 
 import logging
 import queue
+import shutil
 import sqlite3
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,6 +18,7 @@ from . import textproc, tts
 log = logging.getLogger("tts-web")
 
 DB_PATH = tts.DATA_DIR / "library.db"
+PARTS_DIR = tts.AUDIO_DIR / "parts"
 
 # Half a second of silence stitched between chunks for natural pacing.
 _GAP = np.zeros(int(0.5 * tts.SAMPLE_RATE), dtype=np.float32)
@@ -33,6 +36,9 @@ class Job:
     error: str | None = None
     duration: float = 0.0
     created_at: float = field(default_factory=time.time)
+    # Streaming: parts 0..parts_ready-1 are encoded and playable in order.
+    parts_total: int = 0
+    parts_ready: int = 0
 
 
 class JobManager:
@@ -42,6 +48,8 @@ class JobManager:
         self._lock = threading.Lock()
         self._engine: tts.Engine | None = None
         self._init_db()
+        # Part files only matter while their job is streamable in this process.
+        shutil.rmtree(PARTS_DIR, ignore_errors=True)
         threading.Thread(target=self._worker, daemon=True).start()
 
     # -- engine ------------------------------------------------------------
@@ -94,26 +102,66 @@ class JobManager:
             time.sleep(0.5)
         job.status = "running"
         started = time.time()
-        chunks = textproc.chunk_text(job.text)
-        parts: list[np.ndarray] = []
-        for i, chunk in enumerate(chunks):
+        chunks = textproc.chunk_text(job.text) or [" "]
+        job.parts_total = len(chunks)
+        parts_dir = self._parts_dir(job.id)
+        parts_dir.mkdir(parents=True, exist_ok=True)
+
+        durations = [0.0] * len(chunks)
+        finished = [False] * len(chunks)
+        publish_lock = threading.Lock()
+
+        def synth_part(i: int, chunk: str):
             samples = self._engine.synthesize(chunk, job.voice, job.speed)
-            parts.append(samples)
             if i < len(chunks) - 1:
-                parts.append(_GAP)
-            job.progress = (i + 1) / len(chunks)
-        audio = np.concatenate(parts) if parts else np.zeros(1, dtype=np.float32)
-        job.duration = len(audio) / tts.SAMPLE_RATE
-        tts.encode_mp3(audio, self._audio_path(job.id))
+                samples = np.concatenate([samples, _GAP])
+            tts.encode_mp3(samples, self._part_path(job.id, i))
+            with publish_lock:
+                durations[i] = len(samples) / tts.SAMPLE_RATE
+                finished[i] = True
+                job.progress = sum(finished) / len(chunks)
+                # Parts become playable strictly in order: advance the ready
+                # counter over the contiguous finished prefix.
+                ready = job.parts_ready
+                while ready < len(chunks) and finished[ready]:
+                    ready += 1
+                job.duration = sum(durations[:ready])
+                job.parts_ready = ready
+
+        with ThreadPoolExecutor(max_workers=tts.SYNTH_WORKERS) as pool:
+            futures = [pool.submit(synth_part, i, c) for i, c in enumerate(chunks)]
+        for f in futures:
+            f.result()  # surface the first synthesis error, if any
+
+        tts.concat_mp3(
+            [self._part_path(job.id, i) for i in range(len(chunks))],
+            self._audio_path(job.id))
+        job.duration = sum(durations)
         self._save_to_library(job)
         job.status = "done"
         elapsed = time.time() - started
-        log.info("job %s: %.0fs audio in %.0fs (%.1fx realtime)",
-                 job.id, job.duration, elapsed, job.duration / max(elapsed, 0.01))
+        log.info("job %s: %.0fs audio in %.0fs (%.1fx realtime, %d parts)",
+                 job.id, job.duration, elapsed,
+                 job.duration / max(elapsed, 0.01), len(chunks))
 
     @staticmethod
     def _audio_path(item_id: str) -> Path:
         return tts.AUDIO_DIR / f"{item_id}.mp3"
+
+    @staticmethod
+    def _parts_dir(item_id: str) -> Path:
+        return PARTS_DIR / item_id
+
+    @classmethod
+    def _part_path(cls, item_id: str, index: int) -> Path:
+        return cls._parts_dir(item_id) / f"{index:05d}.mp3"
+
+    def part_path(self, job_id: str, index: int) -> Path | None:
+        job = self._jobs.get(job_id)
+        if job is None or not 0 <= index < job.parts_ready:
+            return None
+        path = self._part_path(job_id, index)
+        return path if path.exists() else None
 
     # -- library -----------------------------------------------------------
 
@@ -167,5 +215,6 @@ class JobManager:
             deleted = db.execute(
                 "DELETE FROM library WHERE id = ?", (item_id,)).rowcount
         self._audio_path(item_id).unlink(missing_ok=True)
+        shutil.rmtree(self._parts_dir(item_id), ignore_errors=True)
         self._jobs.pop(item_id, None)
         return bool(deleted)

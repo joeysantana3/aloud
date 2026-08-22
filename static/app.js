@@ -11,10 +11,16 @@ const els = {
   progressLabel: $("progressLabel"), statusDot: $("statusDot"),
   libList: $("libList"), libEmpty: $("libEmpty"),
   player: $("player"), playerTitle: $("playerTitle"), audio: $("audio"),
+  seek: $("seek"), curTime: $("curTime"), durTime: $("durTime"),
+  playPause: $("playPause"), back10: $("back10"), fwd10: $("fwd10"),
+  iconPlay: $("iconPlay"), iconPause: $("iconPause"),
 };
 
 const METER_BARS = 28;
 let playingId = null;
+// Live-stream state while a job is generating: parts play back-to-back, then
+// the player hands off to the finished file at the next part boundary.
+let stream = null;
 
 /* ---------- compose ---------- */
 
@@ -111,6 +117,8 @@ els.generate.addEventListener("click", async () => {
   if (file) form.append("file", file);
   else form.append("text", text);
 
+  unlockAudio(); // must happen inside the tap, before the async work below
+
   els.generate.disabled = true;
   els.progress.hidden = false;
   els.meter.classList.add("running");
@@ -141,19 +149,116 @@ async function pollJob(id) {
     if (!res.ok) throw new Error("Lost track of the job");
     const job = await res.json();
     if (job.status === "error") throw new Error(job.error || "Generation failed");
+    syncStream(job);
     if (job.status === "done") {
       paintMeter(1);
       setProgressLabel(`Done — ${fmtDuration(job.duration)} of audio`);
       await loadLibrary();
-      play(id, job.title);
+      // If the live stream is (or was) playing, it hands off to the full file
+      // at the next part boundary; only autoplay when nothing is playing.
+      if (!stream && playingId === null) play(id, job.title);
       return;
     }
     paintMeter(job.progress);
+    const pct = Math.round(job.progress * 100);
     setProgressLabel(job.status === "queued" ? "Waiting in line…"
-      : `Reading… ${Math.round(job.progress * 100)}%`);
+      : stream && stream.id === id ? `Reading… ${pct}% — playing as it goes`
+      : `Reading… ${pct}%`);
     await new Promise((r) => setTimeout(r, 1000));
   }
 }
+
+/* ---------- live streaming while generating ---------- */
+
+// iOS only allows audio.play() on an element that has played during a user
+// gesture. Priming it with a silent clip on the Generate tap unlocks the
+// element so streaming can start later from the polling loop.
+const SILENT_WAV = "data:audio/wav;base64,UklGRjQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YRAAAAAAAAAAAAAAAAAAAAAAAAAA";
+let audioUnlocked = false;
+
+function unlockAudio() {
+  // Anything played this session (playingId set, stream live, or currently
+  // audible) means the element is already unlocked — don't touch its src.
+  if (audioUnlocked || playingId !== null || stream || !els.audio.paused) {
+    audioUnlocked = true;
+    return;
+  }
+  els.audio.src = SILENT_WAV;
+  els.audio.play().then(() => {
+    audioUnlocked = true;
+    els.audio.pause();
+  }).catch(() => {});
+}
+
+function syncStream(job) {
+  if (stream && stream.id === job.id) {
+    stream.ready = job.parts_ready;
+    stream.total = job.parts_total;
+    stream.done = job.status === "done";
+    if (stream.waiting && (stream.done || stream.index + 1 < stream.ready)) {
+      stream.waiting = false;
+      streamAdvance();
+    }
+    return;
+  }
+  // Start listening as soon as the first part exists — unless the user is
+  // actively listening to something else right now (paused/finished audio
+  // doesn't count, or one library tap would suppress streaming all session).
+  if (!stream && job.parts_ready > 0 && job.status !== "done" &&
+      (playingId === null || playingId === job.id || els.audio.paused)) {
+    stream = { id: job.id, title: job.title, index: -1, offset: 0, waiting: false,
+               ready: job.parts_ready, total: job.parts_total, done: false };
+    playingId = job.id;
+    els.player.hidden = false;
+    els.playerTitle.textContent = `${job.title} — live`;
+    setLiveMode(true);
+    setMediaSession(`${job.title} — live`);
+    document.querySelectorAll(".lib-item").forEach((el) =>
+      el.classList.toggle("playing", el.dataset.id === job.id));
+    streamAdvance();
+  }
+}
+
+function streamAdvance() {
+  if (!stream) return;
+  const next = stream.index + 1;
+  if (stream.done) {
+    streamHandoff();
+    return;
+  }
+  if (next < stream.ready) {
+    stream.index = next;
+    els.audio.src = `/api/jobs/${stream.id}/parts/${next}`;
+    els.audio.play().catch(() => {});
+  } else {
+    stream.waiting = true; // buffer underrun — resume on next poll
+  }
+}
+
+// Generation finished: swap to the complete file, keeping the position, so
+// scrubbing and download-length are correct.
+function streamHandoff() {
+  const s = stream;
+  stream = null;
+  els.playerTitle.textContent = s.title;
+  setLiveMode(false);
+  setMediaSession(s.title);
+  els.audio.src = `/api/library/${s.id}/audio`;
+  els.audio.addEventListener("loadedmetadata", () => {
+    els.audio.currentTime = Math.min(s.offset, els.audio.duration || s.offset);
+  }, { once: true });
+  els.audio.play().catch(() => {});
+}
+
+els.audio.addEventListener("ended", () => {
+  if (stream) {
+    stream.offset += els.audio.duration || 0;
+    streamAdvance();
+    return;
+  }
+  // Finished a library item: forget the resume point so it restarts fresh.
+  if (playingId) clearPosition(playingId);
+});
 
 /* ---------- library ---------- */
 
@@ -208,6 +313,13 @@ function renderItem(item) {
   const meta = document.createElement("div");
   meta.className = "lib-meta";
   meta.textContent = `${fmtDuration(item.duration)} · ${item.voice} · ${fmtDate(item.created_at)}`;
+  const resumeAt = savedPosition(item.id);
+  if (resumeAt) {
+    const marker = document.createElement("span");
+    marker.className = "lib-resume";
+    marker.textContent = ` · at ${fmtTime(resumeAt)}`;
+    meta.append(marker);
+  }
   main.append(title, meta, miniWave(item.id));
 
   const actions = document.createElement("div");
@@ -221,6 +333,7 @@ function renderItem(item) {
   del.addEventListener("click", async () => {
     if (!confirm(`Delete “${item.title}”?`)) return;
     await fetch(`/api/library/${item.id}`, { method: "DELETE" });
+    clearPosition(item.id);
     if (playingId === item.id) stopPlayer();
     loadLibrary();
   });
@@ -232,17 +345,181 @@ function renderItem(item) {
 
 /* ---------- player ---------- */
 
+const SKIP_SECS = 10;
+let scrubbing = false;
+let lastSaved = 0;
+
+function fmtTime(secs) {
+  const s = Math.max(0, Math.floor(secs || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${ss}` : `${m}:${ss}`;
+}
+
+/* Per-item resume points, so an hour-long piece picks up where you left off. */
+const posKey = (id) => `aloud:pos:${id}`;
+
+function savedPosition(id) {
+  try {
+    const t = Number(localStorage.getItem(posKey(id)));
+    return Number.isFinite(t) && t > 5 ? t : 0;
+  } catch { return 0; }
+}
+
+function savePosition() {
+  if (stream || !playingId) return;
+  const t = els.audio.currentTime;
+  try {
+    if (t > 5 && t < (els.audio.duration || Infinity) - 5) {
+      localStorage.setItem(posKey(playingId), String(Math.floor(t)));
+    }
+  } catch {}
+}
+
+function clearPosition(id) {
+  try { localStorage.removeItem(posKey(id)); } catch {}
+}
+
+function setLiveMode(on) {
+  els.seek.disabled = on;
+  els.back10.disabled = on;
+  els.fwd10.disabled = on;
+  if (on) {
+    els.seek.value = 0;
+    els.seek.style.setProperty("--played", "0%");
+    els.durTime.textContent = "live";
+  }
+}
+
+function updateSeekUI() {
+  if (scrubbing || stream) {
+    if (stream) els.curTime.textContent = fmtTime(stream.offset + els.audio.currentTime);
+    return;
+  }
+  const dur = els.audio.duration;
+  if (Number.isFinite(dur) && dur > 0) {
+    els.seek.max = dur;
+    els.durTime.textContent = fmtTime(dur);
+  }
+  els.seek.value = els.audio.currentTime;
+  els.curTime.textContent = fmtTime(els.audio.currentTime);
+  els.seek.style.setProperty("--played",
+    `${dur ? (els.audio.currentTime / dur) * 100 : 0}%`);
+}
+
+function setPlayIcon(playing) {
+  els.iconPlay.hidden = playing;
+  els.iconPause.hidden = !playing;
+  els.playPause.setAttribute("aria-label", playing ? "Pause" : "Play");
+}
+
+function skipBy(delta) {
+  if (stream) return;
+  const dur = els.audio.duration || Infinity;
+  els.audio.currentTime = Math.min(Math.max(0, els.audio.currentTime + delta), dur);
+  updateSeekUI();
+}
+
+els.playPause.addEventListener("click", () => {
+  if (els.audio.paused) els.audio.play().catch(() => {});
+  else els.audio.pause();
+});
+els.back10.addEventListener("click", () => skipBy(-SKIP_SECS));
+els.fwd10.addEventListener("click", () => skipBy(SKIP_SECS));
+
+// Dragging previews the timestamp; releasing commits the seek. The label
+// turns amber while scrubbing so you can land on an exact time.
+els.seek.addEventListener("input", () => {
+  scrubbing = true;
+  els.seek.closest(".scrub-row").classList.add("scrubbing");
+  els.curTime.textContent = fmtTime(els.seek.value);
+  els.seek.style.setProperty("--played",
+    `${els.seek.max ? (els.seek.value / els.seek.max) * 100 : 0}%`);
+});
+els.seek.addEventListener("change", () => {
+  scrubbing = false;
+  els.seek.closest(".scrub-row").classList.remove("scrubbing");
+  els.audio.currentTime = Number(els.seek.value);
+  updateSeekUI();
+});
+
+els.audio.addEventListener("loadedmetadata", () => { updateSeekUI(); syncPositionState(); });
+els.audio.addEventListener("seeked", () => { savePosition(); syncPositionState(); });
+els.audio.addEventListener("play", () => { setPlayIcon(true); syncPositionState(); });
+els.audio.addEventListener("pause", () => { setPlayIcon(false); savePosition(); });
+els.audio.addEventListener("timeupdate", () => {
+  updateSeekUI();
+  const now = Date.now();
+  if (now - lastSaved > 3000) { lastSaved = now; savePosition(); }
+});
+window.addEventListener("pagehide", savePosition);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") savePosition();
+});
+
+/* Lock-screen / control-center: named skip actions replace the default
+   prev/next-track buttons with ±10s on iOS. */
+function syncPositionState() {
+  if (!("mediaSession" in navigator)) return;
+  const dur = els.audio.duration;
+  if (!stream && Number.isFinite(dur) && dur > 0) {
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: dur,
+        playbackRate: els.audio.playbackRate,
+        position: Math.min(els.audio.currentTime, dur),
+      });
+    } catch {}
+  }
+}
+
+function setMediaSession(title) {
+  if (!("mediaSession" in navigator)) return;
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title, artist: "Aloud",
+    artwork: [{ src: "/icons/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+  });
+}
+
+if ("mediaSession" in navigator) {
+  const ms = navigator.mediaSession;
+  ms.setActionHandler("play", () => els.audio.play().catch(() => {}));
+  ms.setActionHandler("pause", () => els.audio.pause());
+  ms.setActionHandler("seekbackward", (e) => skipBy(-(e.seekOffset || SKIP_SECS)));
+  ms.setActionHandler("seekforward", (e) => skipBy(e.seekOffset || SKIP_SECS));
+  try {
+    ms.setActionHandler("seekto", (e) => {
+      if (stream) return;
+      els.audio.currentTime = e.seekTime;
+      updateSeekUI();
+    });
+  } catch {}
+}
+
 function play(id, title) {
+  stream = null; // picking a library item cancels any live stream
   playingId = id;
   els.player.hidden = false;
   els.playerTitle.textContent = title;
+  setLiveMode(false);
   els.audio.src = `/api/library/${id}/audio`;
+  const resumeAt = savedPosition(id);
+  if (resumeAt) {
+    els.audio.addEventListener("loadedmetadata", () => {
+      if (playingId === id && !stream) {
+        els.audio.currentTime = Math.min(resumeAt, (els.audio.duration || resumeAt) - 1);
+      }
+    }, { once: true });
+  }
   els.audio.play().catch(() => {});
+  setMediaSession(title);
   document.querySelectorAll(".lib-item").forEach((el) =>
     el.classList.toggle("playing", el.dataset.id === id));
 }
 
 function stopPlayer() {
+  stream = null;
   playingId = null;
   els.audio.pause();
   els.audio.removeAttribute("src");
