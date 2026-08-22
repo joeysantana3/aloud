@@ -1,5 +1,6 @@
 """Turn pasted text or uploads (.txt/.md/.html/.mht) into speakable prose."""
 
+import codecs
 import email
 import email.policy
 import re
@@ -50,9 +51,51 @@ def markdown_to_speakable(md_text: str) -> str:
     return normalize_text(extractor.text())
 
 
+# Invisible or unspeakable characters, dropped outright. U+FFFD leads the
+# list: a bad decode upstream leaves those behind, and they reach the
+# transcript as diamond question marks.
+_DROP = (
+    "�"                                  # replacement character
+    "​‌‍⁠﻿"          # zero-width, BOM
+    "­͏᠎"                      # soft hyphen, joiners
+)
+# Every exotic space collapses to a plain one.
+_SPACES = (
+    "        "
+    "       　"
+)
+# Typography the narrator handles more reliably as ASCII.
+_PUNCT = {
+    "‘": "'", "’": "'", "‚": "'", "‛": "'",
+    "“": '"', "”": '"', "„": '"', "‟": '"',
+    "′": "'", "″": '"', "«": '"', "»": '"',
+    "‐": "-", "‑": "-", "‒": "-", "–": "-",
+    "—": "-", "―": "-", "•": "-", "·": "-",
+}
+
+_TRANSLATE = {ord(c): None for c in _DROP}
+_TRANSLATE.update({ord(c): " " for c in _SPACES})
+_TRANSLATE.update({ord(k): v for k, v in _PUNCT.items()})
+
+# Control characters (tab/newline survive), then emoji, dingbats and arrows:
+# espeak either reads their names aloud ("grinning face") or stumbles.
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SYMBOL_RE = re.compile(
+    "[\U0001f000-\U0001faff←-⇿☀-➿"
+    "⬀-⯿︎️]"
+)
+
+
+def clean_characters(text: str) -> str:
+    """Drop or fold characters that shouldn't reach the voice or transcript."""
+    text = text.translate(_TRANSLATE)
+    text = _CONTROL_RE.sub("", text)
+    return _SYMBOL_RE.sub("", text)
+
+
 def normalize_text(text: str) -> str:
     """Whitespace cleanup and punctuation fixes for smoother narration."""
-    text = text.replace(" ", " ")
+    text = clean_characters(text)
     # Ensure block boundaries (e.g. headings) end with sentence punctuation
     # so the TTS model pauses instead of running lines together.
     lines = []
@@ -151,12 +194,15 @@ def mht_to_html(raw: bytes) -> str:
     """Pull the HTML document out of an MHTML/.mht single-file web archive.
 
     MHT is MIME multipart (the email wire format): the stdlib parser handles
-    the part boundaries, content-transfer-encoding, and charsets.
+    the part boundaries and content-transfer-encoding. Decoding is ours,
+    though — Chrome omits the charset on the part, and get_content() would
+    then assume ASCII and replace every accent and curly quote with U+FFFD.
     """
     msg = email.message_from_bytes(raw, policy=email.policy.default)
     for part in msg.walk():
         if part.get_content_type() == "text/html":
-            return part.get_content()
+            return decode_html(part.get_payload(decode=True) or b"",
+                               part.get_content_charset())
     raise ValueError("No HTML document found in this .mht file")
 
 
@@ -169,7 +215,7 @@ def prepare_upload(raw: bytes, filename: str | None) -> tuple[str, str | None]:
     if name.endswith((".mht", ".mhtml")):
         return html_to_speakable(mht_to_html(raw))
     if name.endswith((".html", ".htm")):
-        return html_to_speakable(_decode_html(raw))
+        return html_to_speakable(decode_html(raw))
     try:
         content = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -177,18 +223,41 @@ def prepare_upload(raw: bytes, filename: str | None) -> tuple[str, str | None]:
     return prepare(content, filename), None
 
 
-def _decode_html(raw: bytes) -> str:
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
-    m = re.search(rb'charset=["\']?([\w-]+)', raw[:2048])
-    if m:
+_META_CHARSET_RE = re.compile(rb'charset=["\']?\s*([\w.:-]+)', re.I)
+
+
+def decode_html(raw: bytes, declared: str | None = None) -> str:
+    """Decode page bytes to text, guessing the encoding when it isn't stated.
+
+    Order matters. A BOM is decisive; otherwise strict UTF-8 that parses is
+    almost certainly UTF-8 (false positives are vanishingly rare), and only
+    when that fails do the declared and <meta> charsets get a turn, with
+    cp1252 as the last legacy guess. Every step is strict, so a wrong guess
+    falls through rather than silently producing U+FFFD.
+    """
+    for bom, enc in ((codecs.BOM_UTF8, "utf-8-sig"),
+                     (codecs.BOM_UTF16_LE, "utf-16"),
+                     (codecs.BOM_UTF16_BE, "utf-16")):
+        if raw.startswith(bom):
+            try:
+                return raw.decode(enc)
+            except UnicodeDecodeError:
+                break
+
+    meta = m.group(1).decode("ascii", "ignore") if (
+        m := _META_CHARSET_RE.search(raw[:4096])) else None
+    # UTF-16 has to be tried before UTF-8: its ASCII text is interleaved with
+    # NUL bytes, which UTF-8 decodes happily into a string full of them.
+    wide = [c for c in (declared, meta) if c and "16" in c.lower()]
+    for enc in [*wide, "utf-8", meta, declared, "cp1252"]:
+        if not enc:
+            continue
         try:
-            return raw.decode(m.group(1).decode("ascii", "ignore"))
+            return raw.decode(enc)
         except (UnicodeDecodeError, LookupError):
-            pass
-    return raw.decode("latin-1", errors="replace")
+            continue
+    # Nothing parsed cleanly; clean_characters() strips the damage later.
+    return raw.decode("utf-8", errors="replace")
 
 
 _SENTENCE_RE = re.compile(r"(?<=[.!?…])\s+")
