@@ -15,7 +15,9 @@ COPY static ./static
 ENV DATA_DIR=/data
 EXPOSE 8880
 
+# Render ignores Docker HEALTHCHECK (it uses healthCheckPath); kept for local.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=300s \
-    CMD curl -fs http://localhost:8880/api/health || exit 1
+    CMD curl -fs http://localhost:${PORT:-8880}/api/health || exit 1
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8880"]
+# Render injects PORT; default keeps local docker-compose on 8880.
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8880}"]

@@ -1,0 +1,27 @@
+# Render blueprint: single Docker web service with a persistent disk.
+#
+# The disk pins the service to one instance and disables zero-downtime
+# deploys; the app is built for that — jobs interrupted by a deploy are
+# persisted in SQLite and re-queued on boot.
+#
+# Deploy: `render blueprint launch` (or connect the repo in the dashboard).
+
+services:
+  - type: web
+    name: aloud
+    runtime: docker
+    plan: pro # 2 CPU / 4 GB — bump to `pro plus` if generation isn't comfortably faster than realtime
+    region: oregon
+    healthCheckPath: /api/health
+    disk:
+      name: aloud-data
+      mountPath: /data
+      sizeGB: 10
+    envVars:
+      - key: DATA_DIR
+        value: /data
+      # Access token for the app + API. Auto-generated on first deploy;
+      # read it with `render services env get` or in the dashboard, or set
+      # your own value there. Unsetting it turns auth off (LAN/Tailscale use).
+      - key: APP_TOKEN
+        generateValue: true

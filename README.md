@@ -20,6 +20,32 @@ ready in under a minute after that. The app listens on **port 8880**:
 Generated MP3s and the library database live in `./data/` — the container is
 disposable, the data volume is not.
 
+## Deploy to Render
+
+`render.yaml` defines the whole deployment: one Docker web service (Pro
+plan, 2 CPU / 4 GB) with a 10 GB persistent disk mounted at `/data` for the
+models, library DB, and MP3s.
+
+```bash
+render blueprint launch    # from the repo root, with the Render CLI logged in
+```
+
+Notes:
+
+- **Auth.** The blueprint generates an `APP_TOKEN`; grab it from the service's
+  environment in the dashboard (or `render services env`). The web app asks
+  for it once and keeps a year-long cookie; API calls can send
+  `Authorization: Bearer <token>` instead. Unset the variable to turn auth
+  off (e.g. when back behind Tailscale).
+- **First boot** downloads the ~350 MB model onto the disk; later boots reuse
+  it. The health check (`/api/health`) passes while the engine warms up.
+- **Deploys restart the service** (persistent disks rule out zero-downtime
+  deploys). That's accounted for: jobs are persisted in SQLite and any job
+  interrupted mid-generation is re-queued from scratch on boot — the app's
+  poll loop rides through it.
+- **Speed.** Pro (2 CPU) should be moderately faster than realtime; if it
+  isn't keeping up for you, bump `plan` to `pro plus` (4 CPU).
+
 ## iPhone tips
 
 - Open the URL in Safari and use **Share → Add to Home Screen** to install it

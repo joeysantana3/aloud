@@ -54,6 +54,7 @@ class JobManager:
         self._init_db()
         # Part files only matter while their job is streamable in this process.
         shutil.rmtree(PARTS_DIR, ignore_errors=True)
+        self._recover_jobs()
         threading.Thread(target=self._worker, daemon=True).start()
 
     # -- engine ------------------------------------------------------------
@@ -82,11 +83,74 @@ class JobManager:
         )
         with self._lock:
             self._jobs[job.id] = job
+        # Persist before enqueueing: a restart mid-job re-queues from this row.
+        with self._db() as db:
+            db.execute(
+                "INSERT INTO jobs (id, title, text, voice, speed, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (job.id, job.title, job.text, job.voice, job.speed,
+                 job.status, job.created_at),
+            )
         self._queue.put(job.id)
         return job
 
     def get(self, job_id: str) -> Job | None:
         return self._jobs.get(job_id)
+
+    def job_state(self, job_id: str) -> dict | None:
+        """Pollable job state; falls back to the persisted record so clients
+        polling across a restart/deploy get an answer instead of a 404."""
+        job = self._jobs.get(job_id)
+        if job is not None:
+            return {
+                "id": job.id, "title": job.title, "status": job.status,
+                "progress": round(job.progress, 3),
+                "duration": round(job.duration, 1),
+                "parts_total": job.parts_total, "parts_ready": job.parts_ready,
+                "error": job.error,
+            }
+        with self._db() as db:
+            row = db.execute(
+                "SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            return None
+        done = row["status"] == "done"
+        return {
+            "id": row["id"], "title": row["title"], "status": row["status"],
+            "progress": 1.0 if done else 0.0,
+            "duration": round(row["duration"], 1),
+            "parts_total": 0, "parts_ready": 0,
+            "error": row["error"],
+        }
+
+    def _recover_jobs(self):
+        """Re-queue jobs a restart interrupted; prune old finished records."""
+        with self._db() as db:
+            db.execute(
+                "DELETE FROM jobs WHERE status IN ('done', 'error') "
+                "AND created_at < ?", (time.time() - 7 * 86400,))
+            rows = db.execute(
+                "SELECT * FROM jobs WHERE status IN ('queued', 'running') "
+                "ORDER BY created_at").fetchall()
+        for r in rows:
+            job = Job(id=r["id"], title=r["title"], text=r["text"],
+                      voice=r["voice"], speed=r["speed"],
+                      created_at=r["created_at"])
+            self._jobs[job.id] = job
+            self._queue.put(job.id)
+        if rows:
+            log.info("re-queued %d job(s) interrupted by restart", len(rows))
+
+    def _persist_status(self, job: Job):
+        # The text is only needed to re-queue after a restart; drop it once
+        # the job reaches a terminal state so the DB doesn't grow unbounded.
+        with self._db() as db:
+            db.execute(
+                "UPDATE jobs SET status = ?, error = ?, duration = ?, "
+                "text = CASE WHEN ? IN ('done', 'error') THEN '' ELSE text END "
+                "WHERE id = ?",
+                (job.status, job.error, job.duration, job.status, job.id),
+            )
 
     def _worker(self):
         while True:
@@ -100,11 +164,13 @@ class JobManager:
                 log.exception("job %s failed", job.id)
                 job.status = "error"
                 job.error = str(exc)
+                self._persist_status(job)
 
     def _run(self, job: Job):
         while self._engine is None:
             time.sleep(0.5)
         job.status = "running"
+        self._persist_status(job)
         started = time.time()
         chunks = textproc.chunk_text(job.text) or [" "]
         job.chunks = chunks
@@ -152,6 +218,7 @@ class JobManager:
             log.exception("job %s: timeline write failed", job.id)
         self._save_to_library(job)
         job.status = "done"
+        self._persist_status(job)
         elapsed = time.time() - started
         log.info("job %s: %.0fs audio in %.0fs (%.1fx realtime, %d parts)",
                  job.id, job.duration, elapsed,
@@ -228,6 +295,19 @@ class JobManager:
                     created_at REAL NOT NULL
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    voice TEXT NOT NULL,
+                    speed REAL NOT NULL,
+                    status TEXT NOT NULL,
+                    error TEXT,
+                    duration REAL NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                )
+            """)
 
     @staticmethod
     def _db() -> sqlite3.Connection:
@@ -270,6 +350,7 @@ class JobManager:
         with self._db() as db:
             deleted = db.execute(
                 "DELETE FROM library WHERE id = ?", (item_id,)).rowcount
+            db.execute("DELETE FROM jobs WHERE id = ?", (item_id,))
         self._audio_path(item_id).unlink(missing_ok=True)
         self._timeline_path(item_id).unlink(missing_ok=True)
         shutil.rmtree(self._parts_dir(item_id), ignore_errors=True)

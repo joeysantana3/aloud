@@ -18,7 +18,48 @@ const els = {
   transcript: $("transcript"), transcriptTitle: $("transcriptTitle"),
   transcriptClose: $("transcriptClose"), transcriptBody: $("transcriptBody"),
   followBtn: $("followBtn"),
+  authGate: $("authGate"), authForm: $("authForm"),
+  authToken: $("authToken"), authError: $("authError"),
 };
+
+/* ---------- auth ---------- */
+
+// Hosted deployments require a token (APP_TOKEN on the server); the login
+// endpoint sets an HttpOnly cookie so audio/downloads authenticate too.
+let authRequired = false;
+
+function showAuthGate() {
+  if (authRequired) return;
+  authRequired = true;
+  els.authGate.hidden = false;
+  els.authToken.focus();
+}
+
+// fetch that routes 401s to the auth gate instead of the normal error paths.
+async function api(url, opts) {
+  const res = await fetch(url, opts);
+  if (res.status === 401) {
+    showAuthGate();
+    const err = new Error("Locked — enter the access token");
+    err.auth = true;
+    throw err;
+  }
+  return res;
+}
+
+els.authForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  els.authError.hidden = true;
+  const form = new FormData();
+  form.append("token", els.authToken.value);
+  try {
+    const res = await fetch("/api/auth/login", { method: "POST", body: form });
+    if (!res.ok) throw new Error();
+    location.reload(); // reboot with the cookie in place
+  } catch {
+    els.authError.hidden = false;
+  }
+});
 
 const METER_BARS = 28;
 let playingId = null;
@@ -56,7 +97,7 @@ els.speed.addEventListener("input", () => {
 
 async function loadVoices() {
   try {
-    const res = await fetch("/api/voices");
+    const res = await api("/api/voices");
     const data = await res.json();
     if (!data.ready) {
       els.statusDot.classList.remove("ready");
@@ -81,8 +122,8 @@ async function loadVoices() {
       }
       els.voice.value = data.default;
     }
-  } catch {
-    setTimeout(loadVoices, 3000);
+  } catch (err) {
+    if (!err.auth) setTimeout(loadVoices, 3000);
   }
 }
 
@@ -130,7 +171,7 @@ els.generate.addEventListener("click", async () => {
   setProgressLabel("Sending…");
 
   try {
-    const res = await fetch("/api/jobs", { method: "POST", body: form });
+    const res = await api("/api/jobs", { method: "POST", body: form });
     if (!res.ok) throw new Error((await res.json()).detail || res.statusText);
     const { id } = await res.json();
     await pollJob(id);
@@ -149,7 +190,7 @@ function setProgressLabel(msg, isError = false) {
 
 async function pollJob(id) {
   while (true) {
-    const res = await fetch(`/api/jobs/${id}`);
+    const res = await api(`/api/jobs/${id}`);
     if (!res.ok) throw new Error("Lost track of the job");
     const job = await res.json();
     if (job.status === "error") throw new Error(job.error || "Generation failed");
@@ -348,10 +389,12 @@ function miniWave(id) {
 }
 
 async function loadLibrary() {
-  const res = await fetch("/api/library");
-  const { items } = await res.json();
-  els.libEmpty.hidden = items.length > 0;
-  els.libList.replaceChildren(...items.map(renderItem));
+  try {
+    const res = await api("/api/library");
+    const { items } = await res.json();
+    els.libEmpty.hidden = items.length > 0;
+    els.libList.replaceChildren(...items.map(renderItem));
+  } catch {} // auth gate (or a blip); the reload after login repaints
 }
 
 function renderItem(item) {

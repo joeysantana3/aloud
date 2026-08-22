@@ -2,11 +2,13 @@
 
 import asyncio
 import logging
+import os
 import re
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -33,19 +35,59 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="tts-web", lifespan=lifespan)
 
+# -- auth --------------------------------------------------------------------
+# Set APP_TOKEN when the app is reachable from the public internet (Render).
+# Unset = auth off, for LAN/Tailscale deployments. The browser exchanges the
+# token for a long-lived HttpOnly cookie so <audio> and download links work
+# without header plumbing; Bearer is accepted too for curl/scripts.
+
+APP_TOKEN = os.environ.get("APP_TOKEN", "")
+AUTH_COOKIE = "aloud_auth"
+AUTH_COOKIE_MAX_AGE = 365 * 86400
+
+
+def _token_ok(candidate: str) -> bool:
+    return bool(candidate) and secrets.compare_digest(candidate, APP_TOKEN)
+
+
+def require_auth(request: Request):
+    if not APP_TOKEN:
+        return
+    bearer = request.headers.get("authorization", "")
+    if bearer.startswith("Bearer ") and _token_ok(bearer[7:]):
+        return
+    if _token_ok(request.cookies.get(AUTH_COOKIE, "")):
+        return
+    raise HTTPException(401, "Not authorized")
+
+
+@app.post("/api/auth/login")
+def login(request: Request, response: Response, token: str = Form("")):
+    if not APP_TOKEN:
+        return {"auth": "off"}
+    if not _token_ok(token):
+        raise HTTPException(401, "Wrong token")
+    secure = request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
+    response.set_cookie(AUTH_COOKIE, token, max_age=AUTH_COOKIE_MAX_AGE,
+                        httponly=True, secure=secure, samesite="lax")
+    return {"auth": "ok"}
+
 
 @app.get("/api/health")
 def health():
     return {"status": "ok", "engine_ready": manager.ready}
 
 
-@app.get("/api/voices")
+api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])
+
+
+@api.get("/voices")
 def voices():
     return {"ready": manager.ready, "voices": manager.voices(),
             "default": tts.DEFAULT_VOICE}
 
 
-@app.post("/api/jobs")
+@api.post("/jobs")
 async def create_job(
     text: str = Form(""),
     title: str = Form(""),
@@ -78,20 +120,15 @@ async def create_job(
     return {"id": job.id, "title": job.title}
 
 
-@app.get("/api/jobs/{job_id}")
+@api.get("/jobs/{job_id}")
 def job_status(job_id: str):
-    job = manager.get(job_id)
-    if job is None:
+    state = manager.job_state(job_id)
+    if state is None:
         raise HTTPException(404, "No such job")
-    return {
-        "id": job.id, "title": job.title, "status": job.status,
-        "progress": round(job.progress, 3), "duration": round(job.duration, 1),
-        "parts_total": job.parts_total, "parts_ready": job.parts_ready,
-        "error": job.error,
-    }
+    return state
 
 
-@app.get("/api/jobs/{job_id}/parts/{index}")
+@api.get("/jobs/{job_id}/parts/{index}")
 def job_part(job_id: str, index: int):
     path = manager.part_path(job_id, index)
     if path is None:
@@ -99,7 +136,7 @@ def job_part(job_id: str, index: int):
     return FileResponse(path, media_type="audio/mpeg")
 
 
-@app.get("/api/jobs/{job_id}/chunks")
+@api.get("/jobs/{job_id}/chunks")
 def job_chunks(job_id: str):
     """Chunk texts for the live transcript while a job streams (in-memory,
     same lifetime contract as job parts)."""
@@ -110,12 +147,12 @@ def job_chunks(job_id: str):
                        for c in job.chunks]}
 
 
-@app.get("/api/library")
+@api.get("/library")
 def library():
     return {"items": manager.library()}
 
 
-@app.get("/api/library/{item_id}/audio")
+@api.get("/library/{item_id}/audio")
 def library_audio(item_id: str, download: bool = False):
     path = manager.audio_path(item_id)
     if path is None:
@@ -129,7 +166,7 @@ def library_audio(item_id: str, download: bool = False):
     return FileResponse(path, media_type="audio/mpeg", headers=headers)
 
 
-@app.get("/api/library/{item_id}/timeline")
+@api.get("/library/{item_id}/timeline")
 def library_timeline(item_id: str):
     path = manager.timeline_path(item_id)
     if path is None:
@@ -137,11 +174,12 @@ def library_timeline(item_id: str):
     return FileResponse(path, media_type="application/json")
 
 
-@app.delete("/api/library/{item_id}")
+@api.delete("/library/{item_id}")
 def delete_item(item_id: str):
     if not manager.delete(item_id):
         raise HTTPException(404, "No such item")
     return {"deleted": item_id}
 
 
+app.include_router(api)
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
