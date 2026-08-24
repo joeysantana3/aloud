@@ -3,6 +3,7 @@
 import codecs
 import email
 import email.policy
+import os
 import re
 from collections import Counter
 from html.parser import HTMLParser
@@ -220,8 +221,8 @@ _PAGE_NUM_RE = re.compile(r"(?:page\s*)?\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?", re.I
 # Fraction of the page height treated as the header/footer band.
 _EDGE_FRAC = 0.12
 # Stop pulling pages well past the request cap; no point extracting a book
-# the endpoint will reject anyway (MAX_TEXT_CHARS in main.py is half this).
-_MAX_PDF_CHARS = 400_000
+# the endpoint will reject anyway (double MAX_TEXT_CHARS, same env override).
+_MAX_PDF_CHARS = 2 * int(os.environ.get("MAX_TEXT_CHARS", "200000"))
 # A paragraph ending in one of these is complete; anything else may continue
 # in the next block (page or column break mid-sentence).
 _PARA_END = ".!?…:;\"'"

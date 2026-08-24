@@ -21,7 +21,9 @@ log = logging.getLogger("tts-web")
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
-MAX_TEXT_CHARS = 200_000
+# Default suits the Render plan (~1.2x realtime); raise it where the hardware
+# can chew through a whole book — docker-compose.yml sets it high for local use.
+MAX_TEXT_CHARS = int(os.environ.get("MAX_TEXT_CHARS", "200000"))
 # .mht archives bundle base64 images we discard, so the cap is generous.
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 

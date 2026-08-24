@@ -20,6 +20,11 @@ ready in under a minute after that. The app listens on **port 8880**:
 Generated MP3s and the library database live in `./data/` — the container is
 disposable, the data volume is not.
 
+The local compose file raises `MAX_TEXT_CHARS` to 1.2M (~300–400 book pages),
+so full-length PDFs convert locally; the Render deployment keeps the default
+200k cap, sized to its 2-CPU plan. Don't restart the container mid-book — an
+interrupted job starts over from scratch.
+
 ## Deploy to Render
 
 `render.yaml` defines the whole deployment: one Docker web service (Pro

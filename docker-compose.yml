@@ -7,3 +7,6 @@ services:
       - "8880:8880"
     volumes:
       - ./data:/data
+    environment:
+      # Local hardware handles whole books; Render keeps the default 200k cap.
+      MAX_TEXT_CHARS: "1200000"
