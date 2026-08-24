@@ -1,9 +1,10 @@
-"""Turn pasted text or uploads (.txt/.md/.html/.mht) into speakable prose."""
+"""Turn pasted text or uploads (.txt/.md/.html/.mht/.pdf) into speakable prose."""
 
 import codecs
 import email
 import email.policy
 import re
+from collections import Counter
 from html.parser import HTMLParser
 
 import markdown
@@ -72,10 +73,16 @@ _PUNCT = {
     "‐": "-", "‑": "-", "‒": "-", "–": "-",
     "—": "-", "―": "-", "•": "-", "·": "-",
 }
+# Typographic ligatures, common in PDF text; espeak reads them unreliably.
+_LIGATURES = {
+    "ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi",
+    "ﬄ": "ffl", "ﬅ": "ft", "ﬆ": "st",
+}
 
 _TRANSLATE = {ord(c): None for c in _DROP}
 _TRANSLATE.update({ord(c): " " for c in _SPACES})
 _TRANSLATE.update({ord(k): v for k, v in _PUNCT.items()})
+_TRANSLATE.update({ord(k): v for k, v in _LIGATURES.items()})
 
 # Control characters (tab/newline survive), then emoji, dingbats and arrows:
 # espeak either reads their names aloud ("grinning face") or stumbles.
@@ -206,12 +213,125 @@ def mht_to_html(raw: bytes) -> str:
     raise ValueError("No HTML document found in this .mht file")
 
 
+# -- PDF documents -----------------------------------------------------------
+
+# A block that is nothing but a page number: "3", "Page 3 of 12", "4/10".
+_PAGE_NUM_RE = re.compile(r"(?:page\s*)?\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?", re.I)
+# Fraction of the page height treated as the header/footer band.
+_EDGE_FRAC = 0.12
+# Stop pulling pages well past the request cap; no point extracting a book
+# the endpoint will reject anyway (MAX_TEXT_CHARS in main.py is half this).
+_MAX_PDF_CHARS = 400_000
+# A paragraph ending in one of these is complete; anything else may continue
+# in the next block (page or column break mid-sentence).
+_PARA_END = ".!?…:;\"'"
+
+
+def _pdf_signature(text: str) -> str:
+    """Fold a block for repeat detection: 'Page 3 of 12' == 'Page 4 of 12'."""
+    return re.sub(r"\d+", "#", " ".join(text.split()).lower())
+
+
+def _reflow_block(text: str) -> str:
+    """Collapse one PDF text block into a single flat paragraph."""
+    # An already-hyphenated compound broken at the line end keeps its hyphen
+    # ("state-of-the-\nart"); a plain word wrapped with a hyphen resumes
+    # lowercase and rejoins seamlessly ("under-\nstanding").
+    text = re.sub(r"(-\w+)-\n(?=[a-z])", r"\1-", text)
+    text = re.sub(r"(\w)-\n(?=[a-z])", r"\1", text)
+    # Anything else broken at a line-end hyphen keeps the hyphen.
+    text = text.replace("-\n", "-")
+    return " ".join(text.split())
+
+
+def pdf_to_speakable(raw: bytes) -> tuple[str, str | None]:
+    """Extract (narration_text, doc_title_or_None) from a PDF.
+
+    PDFs are laid out for the eye: text arrives as visual lines and blocks,
+    but normalize_text() treats every line as a sentence boundary — which
+    becomes a pause in the audio and a cue in the transcript. So the work
+    here is reshaping layout into prose, one paragraph per line: repeated
+    headers/footers and page numbers dropped, wrapped lines rejoined,
+    hyphenation repaired, paragraphs merged across page breaks.
+    """
+    import pymupdf  # imported lazily to keep startup lean
+
+    try:
+        doc = pymupdf.open(stream=raw, filetype="pdf")
+    except Exception:
+        raise ValueError("Not a readable PDF file")
+    with doc:
+        if doc.needs_pass:
+            raise ValueError("Password-protected PDFs aren't supported")
+        flags = pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_LIGATURES
+        pages: list[list[tuple[str, bool]]] = []  # per page: (text, in_edge_band)
+        total = 0
+        for page in doc:
+            height = page.rect.height or 1.0
+            blocks = []
+            for x0, y0, x1, y1, text, _num, btype in page.get_text(
+                    "blocks", flags=flags, sort=True):
+                if btype != 0 or not text.strip():
+                    continue
+                edge = y0 < _EDGE_FRAC * height or y1 > (1 - _EDGE_FRAC) * height
+                blocks.append((text, edge))
+                total += len(text)
+            pages.append(blocks)
+            if total > _MAX_PDF_CHARS:
+                break
+
+        # Running headers/footers: short edge-band blocks whose digit-folded
+        # text recurs on many pages.
+        repeats = Counter()
+        if len(pages) >= 3:
+            for blocks in pages:
+                repeats.update({_pdf_signature(t) for t, edge in blocks
+                                if edge and len(t.strip()) < 120})
+        threshold = max(3, len(pages) // 2)
+
+        paragraphs: list[str] = []
+        for blocks in pages:
+            for text, edge in blocks:
+                if _PAGE_NUM_RE.fullmatch(" ".join(text.split())):
+                    continue
+                if (edge and len(text.strip()) < 120
+                        and repeats[_pdf_signature(text)] >= threshold):
+                    continue
+                para = _reflow_block(text)
+                if not para:
+                    continue
+                # An unfinished paragraph followed by a lowercase start is one
+                # paragraph split by a page or column break.
+                if (paragraphs and paragraphs[-1][-1] not in _PARA_END
+                        and para[:1].islower()):
+                    if paragraphs[-1].endswith("-"):
+                        paragraphs[-1] = paragraphs[-1][:-1] + para
+                    else:
+                        paragraphs[-1] += " " + para
+                else:
+                    paragraphs.append(para)
+
+        title = ((doc.metadata or {}).get("title") or "").strip()
+        if (not title
+                or re.search(r"\.(pdf|docx?|indd|qxd)$", title, re.I)
+                or title.lower().startswith(("microsoft word", "untitled"))):
+            title = None
+
+    text = normalize_text("\n".join(paragraphs))
+    if len(re.sub(r"[\W_]", "", text)) < 40:
+        raise ValueError(
+            "No readable text found — this looks like a scanned or image-only PDF")
+    return text, title
+
+
 def prepare_upload(raw: bytes, filename: str | None) -> tuple[str, str | None]:
     """Turn an uploaded file into (speakable_text, document_title_or_None).
 
     Raises ValueError with a user-facing message on undecodable input.
     """
     name = (filename or "").lower()
+    if name.endswith(".pdf") or raw[:5] == b"%PDF-":
+        return pdf_to_speakable(raw)
     if name.endswith((".mht", ".mhtml")):
         return html_to_speakable(mht_to_html(raw))
     if name.endswith((".html", ".htm")):

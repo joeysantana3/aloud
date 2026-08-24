@@ -11,6 +11,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, FastAPI, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 from . import textproc, tts
 from .jobs import JobManager
@@ -101,7 +102,9 @@ async def create_job(
         if len(raw) > MAX_UPLOAD_BYTES:
             raise HTTPException(413, "File too large (25 MB max)")
         try:
-            speak_text, doc_title = textproc.prepare_upload(raw, file.filename)
+            # PDF/MHT parsing can take seconds; keep it off the event loop.
+            speak_text, doc_title = await run_in_threadpool(
+                textproc.prepare_upload, raw, file.filename)
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         if not title:

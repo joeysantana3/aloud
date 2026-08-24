@@ -1,6 +1,6 @@
 # Aloud — self-hosted text-to-speech
 
-Mobile-first web app that turns pasted text or uploaded `.txt`/`.md` files into
+Mobile-first web app that turns pasted text or uploaded `.txt`/`.md`/`.pdf`/web-page files into
 natural-sounding speech using [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M)
 (Apache-2.0) via ONNX Runtime on CPU. Generated audio is saved to a library so
 you can convert long articles once and listen later like podcasts.
@@ -61,6 +61,11 @@ Notes:
   archive (Android Chrome's "Download page"). The main article text is
   narrated; navigation, sidebars, footers, and scripts are skipped, and the
   page title becomes the item title.
+- PDFs are extracted to flowing prose: repeated headers/footers and page
+  numbers are dropped, wrapped and hyphenated lines are rejoined, and
+  paragraphs split across pages are merged so sentence pauses (and the synced
+  transcript) land where they should. Scanned/image-only PDFs aren't
+  supported (no OCR) and are rejected with a clear error.
 - Performance on this machine (Ryzen AI 9 HX PRO 370, CPU inference): roughly
   4–5× realtime — a 10-minute article takes ~2 minutes to generate.
 - API: `POST /api/jobs` (text or file upload), `GET /api/jobs/{id}`,
